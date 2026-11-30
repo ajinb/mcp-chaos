@@ -30,12 +30,14 @@ def cmd_proxy(args) -> int:
     plan = load_fault_plan(args.plan) if args.plan else None
     if args.transport == "stdio":
         from .proxy.stdio import run_stdio_proxy
-        return asyncio.run(run_stdio_proxy(args.server_cmd, plan, strict=args.strict))
+        return asyncio.run(run_stdio_proxy(args.server_cmd, plan, strict=args.strict,
+                                           apply_latency=not args.no_latency))
     if args.transport == "http":
         import uvicorn
 
         from .proxy.http import build_app
-        app = build_app(upstream=args.upstream, plan=plan, strict=args.strict)
+        app = build_app(upstream=args.upstream, plan=plan, strict=args.strict,
+                        apply_latency=not args.no_latency)
         uvicorn.run(app, host="127.0.0.1", port=args.port)
         return 0
     raise SystemExit(f"unknown transport: {args.transport}")
@@ -62,12 +64,16 @@ def build_parser() -> argparse.ArgumentParser:
     stdio = ptr.add_parser("stdio", help="wrap a stdio MCP server command")
     stdio.add_argument("--plan")
     stdio.add_argument("--strict", action="store_true")
+    stdio.add_argument("--no-latency", action="store_true",
+                       help="record latency faults in metrics without delaying responses")
     stdio.add_argument("server_cmd", nargs=argparse.REMAINDER, action=_StripLeadingDashes,
                        help="-- <server command and args>")
 
     http = ptr.add_parser("http", help="front an HTTP MCP server")
     http.add_argument("--plan")
     http.add_argument("--strict", action="store_true")
+    http.add_argument("--no-latency", action="store_true",
+                      help="record latency faults in metrics without delaying responses")
     http.add_argument("--upstream", required=True)
     http.add_argument("--port", type=int, default=8900)
 

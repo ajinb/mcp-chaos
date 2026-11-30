@@ -4,6 +4,7 @@ HTTP endpoint, applying faults via ProxyEngine on the request and response.
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -28,19 +29,21 @@ def _rpc_error(rid, code: int, message: str, status: int = 200) -> JSONResponse:
 
 
 def build_app(upstream: str, plan, strict: bool = False,
-              _http_client_factory=None) -> FastAPI:
+              _http_client_factory=None, apply_latency: bool = True) -> FastAPI:
     """Build the FastAPI proxy app.
 
     Args:
         upstream: URL of the upstream MCP HTTP endpoint.
         plan: FaultPlan to apply.
         strict: Raise on internal errors instead of failing safe.
+        apply_latency: Hold responses back by the injected latency (default).
+            False records latency faults in metrics without sleeping.
         _http_client_factory: Optional callable returning an async context manager
             that behaves like ``httpx.AsyncClient(timeout=30)``. Used in tests to
             inject a fake HTTP client without patching the global class.
     """
     app = FastAPI(title="mcp-chaos http proxy")
-    engine = ProxyEngine(plan, strict=strict)
+    engine = ProxyEngine(plan, strict=strict, apply_latency=apply_latency)
     _make_client = _http_client_factory or (lambda: httpx.AsyncClient(timeout=30))
 
     @app.post("/mcp")
@@ -59,14 +62,25 @@ def build_app(upstream: str, plan, strict: bool = False,
             relay = {k: v for k, v in upstream_resp.headers.items()
                      if k.lower() in _FORWARD_RESPONSE_HEADERS}
             ctype = upstream_resp.headers.get("content-type", "")
+            if upstream_resp.content and ctype.startswith("text/event-stream"):
+                # Streamable HTTP may answer a tools/call as SSE. The body is
+                # buffered, faulted event by event, then relayed.
+                body, delay = engine.process_sse(upstream_resp.content)
+                engine.forget(msg)  # no-op when the stream carried the response
+                if delay:
+                    await asyncio.sleep(delay)
+                return Response(content=body, status_code=upstream_resp.status_code,
+                                media_type=ctype, headers=relay)
             if not upstream_resp.content or not ctype.startswith("application/json"):
-                # 202 for notifications, or an SSE stream: nothing to fault-inject
-                # on, so relay it as-is instead of failing on .json().
+                # 202 for notifications, or another body type: nothing to
+                # fault-inject on, so relay it as-is.
                 engine.forget(msg)
                 return Response(content=upstream_resp.content,
                                 status_code=upstream_resp.status_code,
                                 media_type=ctype or None, headers=relay)
-            out = engine.on_response_message(upstream_resp.json())
+            out, delay = engine.process_response(upstream_resp.json())
+            if delay:
+                await asyncio.sleep(delay)
             return JSONResponse(out, status_code=upstream_resp.status_code, headers=relay)
         except Exception:
             engine.forget(msg)

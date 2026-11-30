@@ -37,28 +37,52 @@ async def _pump_client_to_server(reader: asyncio.StreamReader, writer: asyncio.S
     writer.close()
 
 
-def _rewrite(line: bytes, transform) -> bytes:
-    """Apply `transform` to a JSON-RPC line; anything unparseable passes through verbatim."""
+def _rewrite(line: bytes, engine: ProxyEngine) -> tuple[bytes, float]:
+    """Fault one JSON-RPC line. Returns (line to forward, seconds to delay it).
+
+    Anything unparseable passes through verbatim with no delay.
+    """
     try:
-        return (json.dumps(transform(json.loads(line))) + "\n").encode()
+        msg, delay = engine.process_response(json.loads(line))
+        return (json.dumps(msg) + "\n").encode(), delay
     except (json.JSONDecodeError, ValueError):
-        return line
+        return line, 0.0
 
 
 async def _pump_server_to_client(reader: asyncio.StreamReader, out, engine: ProxyEngine) -> None:
+    delayed: set[asyncio.Task] = set()
+
+    async def write_later(data: bytes, delay: float) -> None:
+        await asyncio.sleep(delay)
+        out.write(data)
+        out.flush()
+
     while not reader.at_eof():
         line = await reader.readline()
         if not line:
             break
-        out.write(_rewrite(line, engine.on_response_message))
-        out.flush()
+        data, delay = _rewrite(line, engine)
+        if delay > 0:
+            # Delay this response only. Sleeping inline would hold back every
+            # later message (head-of-line blocking), which is not what a slow
+            # tool looks like; JSON-RPC responses are matched by id, so the
+            # client copes with them arriving out of order.
+            task = asyncio.create_task(write_later(data, delay))
+            delayed.add(task)
+            task.add_done_callback(delayed.discard)
+        else:
+            out.write(data)
+            out.flush()
+    if delayed:
+        await asyncio.gather(*delayed)
 
 
-async def run_stdio_proxy(server_cmd: list[str], plan, strict: bool = False) -> int:
+async def run_stdio_proxy(server_cmd: list[str], plan, strict: bool = False,
+                          apply_latency: bool = True) -> int:
     """Wrap `server_cmd`, proxying this process's stdin/stdout through it."""
     if not server_cmd:
         raise SystemExit("mcp-chaos proxy stdio: give the server command after `--`")
-    engine = ProxyEngine(plan, strict=strict)
+    engine = ProxyEngine(plan, strict=strict, apply_latency=apply_latency)
     proc = await asyncio.create_subprocess_exec(
         *server_cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         limit=LINE_LIMIT,

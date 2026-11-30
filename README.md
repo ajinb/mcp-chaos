@@ -44,6 +44,8 @@ mcp-chaos proxy http --plan fault-plan.example.yaml --upstream http://localhost:
 
 Faults are declared in a YAML plan ([`fault-plan.example.yaml`](fault-plan.example.yaml)). The proxy **fails safe**: any internal error forwards the original traffic unless you pass `--strict`.
 
+Latency faults are real in live mode: the proxy holds the response back by the injected delay (capped at 120 s per response), so your agent's timeouts and retries actually fire. On stdio only the affected response waits — later messages are not queued behind it. Pass `--no-latency` to record latency in metrics without delaying anything. Over HTTP, `tools/call` results that arrive as Streamable-HTTP SSE (`text/event-stream`) are faulted event by event, with the stream framing (`event:`, `id:`) preserved.
+
 ## Correlated faults (paper §6, Table II)
 
 Independent per-call faults are the benign case. The correlated sweep re-runs the

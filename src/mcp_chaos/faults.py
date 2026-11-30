@@ -28,8 +28,8 @@ class Fault:
 
 @dataclass
 class LatencyFault(Fault):
-    # NOTE(v0.1): in live-proxy mode latency is recorded in metrics but not
-    # actually slept; real delay injection is a v0.2 follow-up.
+    # In live-proxy mode the proxy holds the response back by the injected
+    # latency (pass --no-latency to only record it, as v0.1 did).
     added_ms: float = 250.0
     jitter_ms: float = 0.0
     probability: float = 1.0
