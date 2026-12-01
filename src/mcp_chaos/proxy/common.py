@@ -5,27 +5,40 @@ and rewrites the JSON-RPC response to reflect injected faults.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Any
 
 from ..interceptor import Interceptor
 from ..metrics import MetricsCollector
 from ..types import CallRecord, FaultTag, ToolCall, ToolResult
 
+#: Upper bound on tools/call requests awaiting a response. A request whose
+#: response never arrives (client gave up, server crashed) used to stay in the
+#: map forever; past this many, the oldest are forgotten.
+MAX_PENDING = 10_000
+
 
 class ProxyEngine:
-    def __init__(self, plan, strict: bool = False):
+    def __init__(self, plan, strict: bool = False, max_pending: int = MAX_PENDING):
         self.ix = Interceptor(plan)
         self.metrics = MetricsCollector()
         self.strict = strict
-        # NOTE(v0.2): unmatched requests (dropped responses) accumulate here; bound or expire for long-lived sessions.
-        self._pending: dict[Any, ToolCall] = {}  # JSON-RPC id -> ToolCall
+        self.max_pending = max_pending
+        self._pending: OrderedDict[Any, ToolCall] = OrderedDict()  # JSON-RPC id -> ToolCall
         self._task_seq = 0
 
     def _next_task_id(self) -> str:
         self._task_seq += 1
         return f"live-{self._task_seq}"
 
-    def on_request_message(self, msg: dict) -> dict:
+    def forget(self, msg: Any) -> None:
+        """Drop tracking for a request whose response will never be processed."""
+        if isinstance(msg, dict):
+            self._pending.pop(msg.get("id"), None)
+
+    def on_request_message(self, msg: Any) -> Any:
+        if not isinstance(msg, dict):
+            return msg  # batches and non-object JSON pass through untouched
         try:
             if msg.get("method") == "tools/call":
                 params = msg.get("params", {})
@@ -37,12 +50,19 @@ class ProxyEngine:
                     deadline_ms=1000.0,
                 )
                 self._pending[msg.get("id")] = self.ix.on_request(call)
+                self._pending.move_to_end(msg.get("id"))
+                while len(self._pending) > self.max_pending:
+                    self._pending.popitem(last=False)
         except Exception:
             if self.strict:
                 raise
         return msg
 
-    def on_response_message(self, msg: dict) -> dict:
+    def on_response_message(self, msg: Any) -> Any:
+        if not isinstance(msg, dict):
+            # A JSON array or scalar from the server used to raise AttributeError
+            # here, which escaped the stdio pump and killed the proxy.
+            return msg
         rid = msg.get("id")
         call = self._pending.pop(rid, None)
         if call is None:
